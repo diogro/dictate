@@ -19,11 +19,17 @@ python3 -m venv .venv          # Python ≥ 3.10 with venv (miniforge's works)
 .venv/bin/pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu124
 ```
 
-Claude cleanup is used automatically when credentials are present:
+Claude cleanup is used automatically when an API key is present. Put it in
+`~/.config/dictate/env` (kept out of the repo):
 
 ```sh
-ant auth login   # or set ANTHROPIC_API_KEY
+mkdir -p ~/.config/dictate
+echo 'ANTHROPIC_API_KEY=sk-ant-...' > ~/.config/dictate/env
+chmod 600 ~/.config/dictate/env
 ```
+
+`ANTHROPIC_API_KEY` set in the environment, or an `ant auth login` profile,
+also works.
 
 Without credentials the raw Whisper transcript is typed.
 
@@ -48,7 +54,7 @@ Start at login:
 | `--device` | `auto` | `cuda` (PyTorch) or `cpu` (faster-whisper int8) |
 | `--language` | `auto` | force `en` or `pt` |
 | `--cleanup` | `auto` | `claude` / `off` |
-| `--claude-model` | `claude-opus-5-5` | `claude-haiku-5-5` is faster and cheaper |
+| `--claude-model` | `claude-haiku-5-5` | small and fast; `claude-opus-5-5` for harder cleanups |
 | `--effort` | `low` | Claude effort level |
 | `--output` | `paste` | clipboard + Ctrl+V (Ctrl+Shift+V in terminals), clipboard restored after; `type` simulates keystrokes, which dead keys on intl layouts garble |
 | `--mic` | system default | input device name or index |

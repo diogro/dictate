@@ -202,22 +202,29 @@ class Cleaner:
 
     def __call__(self, text, lang):
         a = self.anthropic
+        request = dict(
+            model=self.model,
+            max_tokens=4096,
+            system=CLEANUP_SYSTEM,
+            output_config={"effort": self.effort},
+            messages=[{
+                "role": "user",
+                "content": f"Language: {'Portuguese' if lang == 'pt' else 'English'}\n"
+                           f"<transcript>\n{text}\n</transcript>",
+            }],
+        )
         try:
-            resp = self.client.beta.messages.create(
-                model=self.model,
-                max_tokens=4096,
-                system=CLEANUP_SYSTEM,
-                output_config={"effort": self.effort},
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-                messages=[{
-                    "role": "user",
-                    "content": f"Language: {'Portuguese' if lang == 'pt' else 'English'}\n"
-                               f"<transcript>\n{text}\n</transcript>",
-                }],
-            )
+            if "haiku" in self.model:
+                # Haiku has no server-side refusal fallback: plain request.
+                resp = self.client.messages.create(**request)
+            else:
+                resp = self.client.beta.messages.create(
+                    **request,
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                )
         except a.AuthenticationError:
-            log.error("Claude: no valid credentials (run `ant auth login` or set ANTHROPIC_API_KEY)")
+            log.error("Claude: invalid credentials (check ANTHROPIC_API_KEY in %s)", ENV_FILE)
             return None
         except a.RateLimitError:
             log.warning("Claude: rate limited, using raw transcript")
@@ -233,6 +240,24 @@ class Cleaner:
             return None
         out = "".join(b.text for b in resp.content if b.type == "text").strip()
         return out
+
+
+ENV_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dictate" / "env"
+
+
+def load_env_file(path=ENV_FILE):
+    """Read KEY=value lines (e.g. ANTHROPIC_API_KEY) without overriding the real environment."""
+    if not path.exists():
+        return
+    if path.stat().st_mode & 0o077:
+        log.warning("%s is readable by other users: run chmod 600 on it", path)
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.removeprefix("export ").strip()
+        os.environ.setdefault(key, value.strip().strip("'\""))
 
 
 def has_claude_credentials():
@@ -427,7 +452,7 @@ def main():
     p.add_argument("--language", default="auto", choices=["auto", "en", "pt"])
     p.add_argument("--cleanup", default="auto", choices=["auto", "claude", "off"],
                    help="auto: use Claude when credentials are present")
-    p.add_argument("--claude-model", default="claude-opus-5-5")
+    p.add_argument("--claude-model", default="claude-haiku-5-5")
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
     p.add_argument("--output", default="paste", choices=["paste", "type"],
                    help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in terminals); type: simulate keystrokes (breaks with dead keys)")
@@ -439,6 +464,7 @@ def main():
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    load_env_file()
     _lock = single_instance(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "dictate.lock")
     try:
         Dictate(args).run()
