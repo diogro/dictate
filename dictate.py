@@ -263,7 +263,9 @@ def load_env_file(path=ENV_FILE):
 def has_claude_credentials():
     if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
         return True
-    return (Path.home() / ".config" / "anthropic").exists()
+    # An `ant auth login` profile stores a credentials file per profile.
+    creds = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anthropic" / "credentials"
+    return creds.is_dir() and any(creds.glob("*.json"))
 
 
 # --------------------------------------------------------------------------- output
