@@ -1,8 +1,10 @@
-# Core: CPU transcription (faster-whisper int8), audio, keyboard, Claude.
-# GPU support is separate: see requirements-gpu.txt and AGENTS.md.
+# Core: works everywhere. CPU transcription is faster-whisper int8.
 faster-whisper
 sounddevice
 numpy
 pynput
-python-xlib
 anthropic
+python-xlib; sys_platform == "linux"
+# Apple Silicon: Whisper on the Metal GPU
+mlx-whisper; sys_platform == "darwin" and platform_machine == "arm64"
+# NVIDIA GPUs on Linux: see requirements-gpu.txt and AGENTS.md

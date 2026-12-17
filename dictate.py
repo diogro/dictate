@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Push-to-talk dictation for X11.
+"""Push-to-talk dictation for Linux (X11) and macOS.
 
-Hold Right Alt, speak (English or Portuguese), release: the speech is
-transcribed locally with Whisper, optionally cleaned up by Claude, and typed
-into whatever text field has focus.
+Hold Right Alt (Right Option on a Mac), speak English or Portuguese, release:
+the speech is transcribed locally with Whisper, optionally cleaned up by
+Claude, and pasted into whatever text field has focus.
 
-Pressing any other key while Right Alt is held cancels the recording, so
-AltGr characters keep working.
+Pressing any other key while the hotkey is held cancels the recording, so
+AltGr / Option characters keep working.
 """
 
 import argparse
@@ -27,6 +27,9 @@ from pynput import keyboard
 SAMPLE_RATE = 16000
 MIN_SECONDS = 0.4
 LANGS = ("en", "pt")
+
+IS_MAC = sys.platform == "darwin"
+HOTKEY_NAME = "Right Option" if IS_MAC else "Right Alt"
 
 log = logging.getLogger("dictate")
 
@@ -65,23 +68,44 @@ Reply with the cleaned text only: no quotes, no preamble, no notes. If the trans
 # --------------------------------------------------------------------------- helpers
 
 class Notifier:
-    """Desktop notifications that replace each other instead of piling up."""
+    """Desktop notifications.
+
+    Linux: notify-send, each one replacing the last. macOS: osascript, which
+    can't replace notifications, so progress messages are skipped there and
+    only results and errors are shown.
+    """
 
     def __init__(self, enabled=True):
-        self.enabled = enabled and shutil.which("notify-send") is not None
+        tool = "osascript" if IS_MAC else "notify-send"
+        self.enabled = enabled and shutil.which(tool) is not None
         self.nid = None
         self.pending = None
         self.cond = threading.Condition()
         if self.enabled:
             threading.Thread(target=self._worker, daemon=True).start()
 
-    def __call__(self, title, body="", urgency="low", timeout_ms=2500):
+    def __call__(self, title, body="", urgency="low", timeout_ms=2500, progress=False):
         """Non-blocking: only the latest message matters, older unsent ones are dropped."""
-        if not self.enabled:
+        if not self.enabled or (progress and IS_MAC):
             return
         with self.cond:
             self.pending = (title, body, urgency, timeout_ms)
             self.cond.notify()
+
+    @staticmethod
+    def _mac_command(title, body):
+        # Pass strings as arguments, not inside the script, so quotes can't break it.
+        return ["osascript",
+                "-e", "on run argv",
+                "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e", "end run",
+                title, body]
+
+    def _linux_command(self, title, body, urgency, timeout_ms):
+        cmd = ["notify-send", "-a", "Dictate", "-u", urgency, "-t", str(timeout_ms), "-p"]
+        if self.nid:
+            cmd += ["-r", self.nid]
+        return cmd + [title, body]
 
     def _worker(self):
         while True:
@@ -90,10 +114,10 @@ class Notifier:
                     self.cond.wait()
                 title, body, urgency, timeout_ms = self.pending
                 self.pending = None
-            cmd = ["notify-send", "-a", "Dictate", "-u", urgency, "-t", str(timeout_ms), "-p"]
-            if self.nid:
-                cmd += ["-r", self.nid]
-            cmd += [title, body]
+            if IS_MAC:
+                cmd = self._mac_command(title, body)
+            else:
+                cmd = self._linux_command(title, body, urgency, timeout_ms)
             try:
                 out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
                 if out.isdigit():
@@ -107,7 +131,8 @@ def single_instance(lock_path):
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit("dictate is already running")
+        print("dictate is already running", file=sys.stderr)
+        sys.exit(3)  # run.sh doesn't retry on 3
     return fh  # keep the handle alive
 
 
@@ -143,6 +168,50 @@ class TorchWhisper:
         return r["text"].strip()
 
 
+class MLXWhisper:
+    """mlx-whisper on Apple Silicon (Metal GPU)."""
+
+    REPOS = {
+        "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+        "turbo": "mlx-community/whisper-large-v3-turbo",
+        "large-v3": "mlx-community/whisper-large-v3-mlx",
+        "medium": "mlx-community/whisper-medium-mlx",
+        "small": "mlx-community/whisper-small-mlx",
+        "base": "mlx-community/whisper-base-mlx",
+        "tiny": "mlx-community/whisper-tiny",
+    }
+
+    def __init__(self, model_name):
+        if not (IS_MAC and os.uname().machine == "arm64"):
+            raise RuntimeError("MLX needs an Apple Silicon Mac")
+        import mlx.core as mx
+        import mlx_whisper
+        from mlx_whisper import audio as mlx_audio
+        from mlx_whisper.transcribe import ModelHolder
+
+        self.mx = mx
+        self.mlx_whisper = mlx_whisper
+        self.audio = mlx_audio
+        self.repo = self.REPOS.get(model_name, model_name)  # or a full HF repo id
+        # transcribe() caches the model in ModelHolder; load it the same way so
+        # language detection and transcription share one copy.
+        self.model = ModelHolder.get_model(self.repo, mx.float16)
+        self.device = "mlx/metal"
+
+    def language_probs(self, audio):
+        a = self.audio
+        mel = a.log_mel_spectrogram(audio, n_mels=self.model.dims.n_mels, padding=a.N_SAMPLES)
+        segment = a.pad_or_trim(mel, a.N_FRAMES, axis=-2).astype(self.mx.float16)
+        _, probs = self.model.detect_language(segment)
+        return probs
+
+    def transcribe(self, audio, lang):
+        r = self.mlx_whisper.transcribe(audio, path_or_hf_repo=self.repo, language=lang,
+                                        temperature=0.0, condition_on_previous_text=False,
+                                        fp16=True)
+        return r["text"].strip()
+
+
 class FasterWhisperCPU:
     """faster-whisper (CTranslate2, int8) on the CPU: the fallback."""
 
@@ -167,7 +236,9 @@ class Transcriber:
     def __init__(self, model_name, device, language):
         self.language = language
         backends = []
-        if device in ("auto", "cuda"):
+        if device in ("auto", "mlx") and IS_MAC:
+            backends.append(MLXWhisper)
+        if device in ("auto", "cuda") and not IS_MAC:
             backends.append(TorchWhisper)
         if device in ("auto", "cpu"):
             backends.append(FasterWhisperCPU)
@@ -278,8 +349,14 @@ def has_claude_credentials():
     if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
         return True
     # An `ant auth login` profile stores a credentials file per profile.
-    creds = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anthropic" / "credentials"
-    return creds.is_dir() and any(creds.glob("*.json"))
+    bases = [Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))]
+    if IS_MAC:
+        bases.append(Path.home() / "Library" / "Application Support")
+    for base in bases:
+        creds = base / "anthropic" / "credentials"
+        if creds.is_dir() and any(creds.glob("*.json")):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- output
@@ -319,28 +396,44 @@ class Typer:
             log.debug("could not read active window class: %s", e)
             return ""
 
-    @staticmethod
-    def _clip(args, data=None, timeout=1.0):
+    # pbcopy/pbpaste pick the text encoding from the locale: force UTF-8 so
+    # accents survive even when launched without a terminal's environment.
+    MAC_ENV = {**os.environ, "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+
+    @classmethod
+    def clip_read(cls, timeout=1.0):
+        cmd = ["pbpaste"] if IS_MAC else ["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"]
         try:
-            if data is None:
-                r = subprocess.run(["xclip", "-selection", "clipboard"] + args,
-                                   capture_output=True, timeout=timeout)
-                return r.stdout if r.returncode == 0 else None
-            # xclip forks to serve the selection: don't capture its stdout or we'd wait on it.
-            subprocess.run(["xclip", "-selection", "clipboard"] + args, input=data,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
-        except subprocess.TimeoutExpired:
+            r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                               env=cls.MAC_ENV if IS_MAC else None)
+            return r.stdout if r.returncode == 0 else None
+        except (subprocess.TimeoutExpired, FileNotFoundError):
             return None
+
+    @classmethod
+    def clip_write(cls, data, timeout=1.0):
+        cmd = ["pbcopy"] if IS_MAC else ["xclip", "-selection", "clipboard", "-i"]
+        try:
+            # xclip forks to serve the selection: don't capture its stdout or we'd wait on it.
+            subprocess.run(cmd, input=data, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout, env=cls.MAC_ENV if IS_MAC else None)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def paste_modifiers(self):
+        if IS_MAC:
+            return [keyboard.Key.cmd]  # Cmd+V works everywhere, Terminal included
+        cls = self._active_wm_class()
+        terminal = any(t in cls for t in self.TERMINALS)
+        log.debug("pasting into %r (terminal=%s)", cls, terminal)
+        return [keyboard.Key.ctrl, keyboard.Key.shift] if terminal else [keyboard.Key.ctrl]
 
     def _paste(self, text):
         # Paste instead of typing: synthetic keystrokes go through the keyboard
         # layout, and dead keys (US alt-intl: ' " ` ~ ^) garble them.
-        previous = self._clip(["-o", "-t", "UTF8_STRING"])
-        self._clip(["-i"], text.encode())
-        cls = self._active_wm_class()
-        terminal = any(t in cls for t in self.TERMINALS)
-        log.debug("pasting into %r (terminal=%s)", cls, terminal)
-        mods = [keyboard.Key.ctrl, keyboard.Key.shift] if terminal else [keyboard.Key.ctrl]
+        previous = self.clip_read()
+        self.clip_write(text.encode())
+        mods = self.paste_modifiers()
         for m in mods:
             self.kb.press(m)
         self.kb.tap("v")
@@ -348,7 +441,7 @@ class Typer:
             self.kb.release(m)
         if previous is not None:
             # Give the app time to read the clipboard before restoring it.
-            threading.Timer(0.5, self._clip, args=(["-i"], previous)).start()
+            threading.Timer(0.5, self.clip_write, args=(previous,)).start()
 
 
 # --------------------------------------------------------------------------- app
@@ -357,12 +450,15 @@ class Dictate:
     def __init__(self, args):
         self.args = args
         self.notify = Notifier(not args.no_notify)
-        # Right Alt sends Alt_R on plain layouts, ISO_Level3_Shift (AltGr) on
-        # intl layouts, Mode_switch on some others: match all by keysym.
-        self.hotkey_vks = {0xFFEA, 0xFE03, 0xFF7E}  # Alt_R, ISO_Level3_Shift, Mode_switch
+        if IS_MAC:
+            self.hotkey_vks = {0x3D}  # kVK_RightOption
+        else:
+            # Right Alt sends Alt_R on plain layouts, ISO_Level3_Shift (AltGr) on
+            # intl layouts, Mode_switch on some others: match all by keysym.
+            self.hotkey_vks = {0xFFEA, 0xFE03, 0xFF7E}
         self.typer = Typer(args.output, not args.no_trailing_space)
 
-        self.notify("Dictate", f"Loading Whisper {args.model}…", timeout_ms=10000)
+        self.notify("Dictate", f"Loading Whisper {args.model}…", timeout_ms=10000, progress=True)
         self.transcribe = Transcriber(args.model, args.device, args.language)
 
         self.clean = None
@@ -399,14 +495,14 @@ class Dictate:
                     self.recording = True
                     self.stream.start()
                     log.info("recording")
-                    self.notify("🎙 Listening…", "release Right Alt to finish", timeout_ms=60000)
+                    self.notify("🎙 Listening…", f"release {HOTKEY_NAME} to finish", timeout_ms=60000, progress=True)
             elif self.recording:
-                # A combo like AltGr+e: not a dictation, drop it.
+                # A combo like AltGr+e / Option+e: not a dictation, drop it.
                 self.recording = False
                 self.cancelled = True
                 self.stream.stop()
                 log.info("cancelled: another key pressed (%s)", key)
-                self.notify("Dictate", "cancelled", timeout_ms=800)
+                self.notify("Dictate", "cancelled", timeout_ms=800, progress=True)
 
     def on_release(self, key):
         if not self.is_hotkey(key):
@@ -422,23 +518,23 @@ class Dictate:
             self.chunks = []
         if len(audio) < MIN_SECONDS * SAMPLE_RATE:
             log.info("too short: %.2fs", len(audio) / SAMPLE_RATE)
-            self.notify("Dictate", "too short", timeout_ms=800)
+            self.notify("Dictate", "too short", timeout_ms=800, progress=True)
             return
         threading.Thread(target=self._process, args=(audio,), daemon=True).start()
 
     def _process(self, audio):
         with self.busy:  # keep dictations in order
             try:
-                self.notify("⏳ Transcribing…", timeout_ms=30000)
+                self.notify("⏳ Transcribing…", timeout_ms=30000, progress=True)
                 t0 = time.time()
                 text, lang = self.transcribe(audio)
                 t1 = time.time()
                 log.info("whisper %.1fs audio -> %.2fs: %r", len(audio) / SAMPLE_RATE, t1 - t0, text)
                 if not text:
-                    self.notify("Dictate", "heard nothing", timeout_ms=1200)
+                    self.notify("Dictate", "heard nothing", timeout_ms=1200, progress=True)
                     return
                 if self.clean:
-                    self.notify("✨ Cleaning up…", text, timeout_ms=30000)
+                    self.notify("✨ Cleaning up…", text, timeout_ms=30000, progress=True)
                     cleaned = self.clean(text, lang)
                     log.info("claude %.2fs: %r", time.time() - t1, cleaned)
                     if cleaned is not None:
@@ -453,10 +549,16 @@ class Dictate:
                 self.notify("Dictate error", str(e), urgency="critical", timeout_ms=5000)
 
     def run(self):
-        self.notify("Dictate ready", f"Hold Right Alt to talk · {self.transcribe.device}"
+        self.notify("Dictate ready", f"Hold {HOTKEY_NAME} to talk · {self.transcribe.device}"
                     + (" · Claude cleanup" if self.clean else ""), timeout_ms=3000)
-        log.info("ready: hold Right Alt to dictate")
+        log.info("ready: hold %s to dictate", HOTKEY_NAME)
         with keyboard.Listener(on_press=self.on_press, on_release=self.on_release) as listener:
+            if IS_MAC and not getattr(listener, "IS_TRUSTED", True):
+                msg = ("macOS is blocking key events. In System Settings → Privacy & Security, "
+                       "allow this app (your terminal, or Python) under Accessibility and "
+                       "Input Monitoring, then restart dictate.")
+                log.error(msg)
+                self.notify("Dictate needs permission", msg, urgency="critical")
             listener.join()
 
 
@@ -464,14 +566,16 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default="large-v3-turbo",
                    help="Whisper model (tiny, base, small, medium, large-v3, large-v3-turbo, …)")
-    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "mlx", "cpu"],
+                   help="auto: MLX on Apple Silicon, CUDA (PyTorch) on NVIDIA, else CPU")
     p.add_argument("--language", default="auto", choices=["auto", "en", "pt"])
     p.add_argument("--cleanup", default="auto", choices=["auto", "claude", "off"],
                    help="auto: use Claude when credentials are present")
     p.add_argument("--claude-model", default="claude-haiku-5-5")
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
     p.add_argument("--output", default="paste", choices=["paste", "type"],
-                   help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in terminals); type: simulate keystrokes (breaks with dead keys)")
+                   help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in Linux terminals, Cmd+V on macOS); "
+                        "type: simulate keystrokes (breaks with dead keys)")
     p.add_argument("--mic", default=None, help="input device name or index (default: system default)")
     p.add_argument("--no-trailing-space", action="store_true")
     p.add_argument("--no-notify", action="store_true")
