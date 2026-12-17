@@ -1,0 +1,43 @@
+[workspace]
+name = "dictate"
+description = "Push-to-talk dictation: hold Right Alt, speak, Whisper transcribes, Claude cleans up"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+
+# Only Python comes from conda-forge. Everything else is from PyPI on purpose:
+# on Linux, conda-forge's portaudio pulls in conda's alsa-lib, which can't see
+# PipeWire/PulseAudio, so the mic only opens as raw hw:0,0 and 16 kHz fails.
+# The PyPI sounddevice loads the system libportaudio2 instead (see AGENTS.md).
+[dependencies]
+python = "3.12.*"
+
+[pypi-dependencies]
+faster-whisper = "*"
+sounddevice = "*"
+numpy = "*"
+pynput = "*"
+anthropic = "*"
+
+[target.linux-64.pypi-dependencies]
+python-xlib = "*"
+
+# Apple Silicon: Whisper on the Metal GPU
+[target.osx-arm64.pypi-dependencies]
+mlx-whisper = "*"
+
+# NVIDIA GPU path (openai-whisper on PyTorch), Linux only: `pixi install -e gpu`.
+# torch 2.6.0 cu124 still has kernels for Maxwell/Pascal (sm_50+) and needs a
+# driver reporting CUDA >= 12.4. For newer GPUs pick another build: see AGENTS.md.
+[feature.gpu]
+platforms = ["linux-64"]
+
+[feature.gpu.pypi-dependencies]
+torch = { version = "==2.6.0", index = "https://download.pytorch.org/whl/cu124" }
+openai-whisper = "*"
+
+[environments]
+gpu = ["gpu"]
+
+[tasks]
+dictate = "python dictate.py"
+test-cleanup = "python tools/test_cleanup.py"

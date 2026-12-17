@@ -22,10 +22,8 @@ See [AGENTS.md](AGENTS.md) for the full install procedure (written so an AI
 agent can follow it on a new machine). In short:
 
 ```sh
-python3 -m venv .venv          # Python ≥ 3.10 with venv
-.venv/bin/pip install -r requirements.txt            # Linux CPU, macOS (MLX on Apple Silicon)
-# NVIDIA GPU on Linux: install a PyTorch build for your card first (see AGENTS.md), then
-.venv/bin/pip install -r requirements-gpu.txt
+pixi install           # Linux CPU, macOS (MLX on Apple Silicon); needs https://pixi.sh
+pixi install -e gpu    # NVIDIA GPU on Linux: check the PyTorch build in pixi.toml first (see AGENTS.md)
 ```
 
 Claude cleanup is used automatically when an API key is present. Put it in
@@ -45,7 +43,7 @@ Without credentials the raw Whisper transcript is pasted.
 
 ```sh
 ./run.sh                 # logs to ~/.cache/dictate.log
-.venv/bin/python dictate.py -v   # foreground, verbose
+pixi run dictate -v       # foreground, verbose
 ```
 
 On macOS, allow your terminal under System Settings → Privacy & Security →

@@ -4,6 +4,11 @@
 #   macOS: LaunchAgent
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
+# Same environment choice as run.sh: "gpu" if installed, else "default"
+if [ -z "$DICTATE_ENV" ]; then
+    if [ -x "$DIR/.pixi/envs/gpu/bin/python" ]; then DICTATE_ENV=gpu; else DICTATE_ENV=default; fi
+fi
+ENVPY="$DIR/.pixi/envs/$DICTATE_ENV/bin/python"
 
 if [ "$(uname)" = "Darwin" ]; then
     LABEL=com.github.diogro.dictate
@@ -17,7 +22,7 @@ if [ "$(uname)" = "Darwin" ]; then
     <key>Label</key><string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$DIR/.venv/bin/python</string>
+        <string>$ENVPY</string>
         <string>$DIR/dictate.py</string>
     </array>
     <key>WorkingDirectory</key><string>$DIR</string>
@@ -29,7 +34,7 @@ if [ "$(uname)" = "Darwin" ]; then
 PLIST
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
-    PY="$(cd "$DIR" && .venv/bin/python -c 'import os, sys; print(os.path.realpath(sys.executable))')"
+    PY="$("$ENVPY" -c 'import os, sys; print(os.path.realpath(sys.executable))')"
     echo "Installed $PLIST"
     echo
     echo "Started at login by launchd, so macOS asks permission for Python itself,"

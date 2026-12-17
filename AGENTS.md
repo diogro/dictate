@@ -27,52 +27,56 @@ echo "$XDG_SESSION_TYPE"       # Linux only: must print x11
 
 ### 2. System packages
 
-**Linux** needs PortAudio (mic), `xclip` (paste), `notify-send`
-(notifications) and Python ≥ 3.10 with `venv`:
+Every platform needs [pixi](https://pixi.sh), which installs Python and all
+Python packages into `.pixi/` inside the repo. Check with `command -v pixi`;
+if it's missing: `curl -fsSL https://pixi.sh/install.sh | sh` (no sudo), then
+open a new shell.
+
+**Linux** also needs PortAudio (mic), `xclip` (paste) and `notify-send`
+(notifications) from the system:
 
 ```sh
 command -v xclip notify-send
 ldconfig -p | grep -q libportaudio.so.2 && echo portaudio ok
-python3 -c 'import sys, venv, ensurepip; print(sys.version)'
 ```
 
 Ask the user to install what's missing (needs sudo). Debian/Ubuntu:
-`sudo apt install libportaudio2 xclip libnotify-bin python3-venv`. Fedora:
-`sudo dnf install portaudio xclip libnotify python3`. Arch:
-`sudo pacman -S portaudio xclip libnotify python`. If the system Python has no
-`ensurepip`, any other Python ≥ 3.10 (miniforge, pyenv, uv) works.
+`sudo apt install libportaudio2 xclip libnotify-bin`. Fedora:
+`sudo dnf install portaudio xclip libnotify`. Arch:
+`sudo pacman -S portaudio xclip libnotify`.
 
-**macOS** needs only Python ≥ 3.10 (`pbcopy`, `osascript` are built in, and
-the `sounddevice` wheel bundles PortAudio). The `/usr/bin/python3` from the
-Xcode command line tools is 3.9: too old. Check, in order:
+PortAudio must be the **system** one. Don't add `portaudio` (or anything that
+pulls in `alsa-lib`) from conda-forge to `pixi.toml`: conda's `alsa-lib`
+doesn't load the system's PipeWire/PulseAudio ALSA plugins, so the mic only
+opens as raw `hw:0,0`, which usually rejects 16 kHz ("Invalid sample rate").
+The same happens when the environment's Python is a conda Python that has
+`alsa-lib` installed, e.g. a miniforge base environment.
 
-```sh
-python3 --version
-command -v brew uv
-```
+**macOS** needs nothing else: `pbcopy` and `osascript` are built in, and the
+`sounddevice` wheel bundles PortAudio.
 
-If there is no Python ≥ 3.10, install one: `brew install python@3.12` (then
-use `python3.12`) or `uv python install 3.12` (then `uv venv --python 3.12
-.venv` in step 3).
-
-### 3. Clone and create the venv
+### 3. Clone and install
 
 ```sh
 git clone https://github.com/diogro/dictate.git ~/projects/dictate
 cd ~/projects/dictate
-python3 -m venv .venv          # or python3.12 -m venv .venv
-.venv/bin/pip install --upgrade pip
-.venv/bin/pip install -r requirements.txt
+pixi install
 ```
 
-`requirements.txt` uses platform markers: on Apple Silicon it also installs
-`mlx-whisper`, on Linux `python-xlib`. That's a working setup on every platform
-except NVIDIA GPUs, which need step 4.
+`pixi.toml` takes Python 3.12 from conda-forge and the rest from PyPI, by
+platform: `python-xlib` on Linux, `mlx-whisper` on Apple Silicon. That's a
+working setup on every platform except NVIDIA GPUs, which need step 4.
+
+On Linux, check that the mic opens at 16 kHz through the system ALSA:
+
+```sh
+pixi run python -c "import sounddevice as sd; sd.check_input_settings(samplerate=16000, channels=1); print('ok', sd.query_devices(kind='input')['name'])"
+```
 
 On Apple Silicon, check MLX:
 
 ```sh
-.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"   # Device(gpu, 0)
+pixi run python -c "import mlx.core as mx; print(mx.default_device())"   # Device(gpu, 0)
 ```
 
 ### 4. NVIDIA GPU (Linux only, optional but much faster)
@@ -84,34 +88,34 @@ nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
 nvidia-smi | grep -o 'CUDA Version: [0-9.]*'
 ```
 
-The GPU path runs openai-whisper on PyTorch. Choose a PyTorch build that
-(a) was compiled for this GPU's compute capability and (b) uses a CUDA version
-no newer than the driver's "CUDA Version":
+The GPU path runs openai-whisper on PyTorch, in pixi's `gpu` environment
+(the `gpu` feature in `pixi.toml`). It needs a PyTorch build that (a) was
+compiled for this GPU's compute capability and (b) uses a CUDA version no newer
+than the driver's "CUDA Version":
 
 - **Maxwell or Pascal (compute 5.x or 6.x)**, e.g. GTX TITAN X, GTX 9xx/10xx:
-  recent PyTorch builds dropped these. Use `torch==2.6.0` from the `cu124`
-  index (needs a driver reporting CUDA ≥ 12.4, i.e. driver 550+):
-  ```sh
-  .venv/bin/pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-  ```
-- **Newer GPUs (compute ≥ 7.5)**: the current PyTorch build for the matching
-  CUDA index from https://pytorch.org/get-started/locally/ (for example `cu126`
-  or `cu128`, not newer than the driver's CUDA version).
+  recent PyTorch builds dropped these. `pixi.toml` already pins
+  `torch==2.6.0` from the `cu124` index, which needs a driver reporting
+  CUDA ≥ 12.4, i.e. driver 550+.
+- **Newer GPUs (compute ≥ 7.5)**: change `torch` under
+  `[feature.gpu.pypi-dependencies]` to the current build and CUDA index from
+  https://pytorch.org/get-started/locally/ (for example `cu126` or `cu128`,
+  not newer than the driver's CUDA version), then `pixi lock`.
 
 Then:
 
 ```sh
-.venv/bin/pip install -r requirements-gpu.txt
-.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_capability(0), torch.cuda.get_arch_list())"
-.venv/bin/python -c "import torch; x=torch.randn(64,64,device='cuda'); print((x@x).sum().item())"
+pixi install -e gpu
+pixi run -e gpu python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_capability(0), torch.cuda.get_arch_list())"
+pixi run -e gpu python -c "import torch; x=torch.randn(64,64,device='cuda'); print((x@x).sum().item())"
 ```
 
 Check: `True`, the device capability (e.g. `(5, 2)` = `sm_52`, covered by
 `sm_50`) is covered by the arch list, and the kernel runs. "no kernel image is
 available" means the build doesn't support this GPU: pick another build.
 Don't use faster-whisper on the GPU for Maxwell/Pascal: current CTranslate2
-wheels have no kernels for them. After installing `openai-whisper`, check with
-`pip list | grep torch` that it didn't replace the chosen `torch`.
+wheels have no kernels for them. `run.sh` uses the `gpu` environment
+automatically once it is installed.
 
 ### 5. Claude cleanup (optional)
 
@@ -142,7 +146,7 @@ If the count is 0, the line is probably missing the `ANTHROPIC_API_KEY=`
 prefix. Then test it (costs a fraction of a cent):
 
 ```sh
-.venv/bin/python tools/test_cleanup.py
+pixi run test-cleanup
 ```
 
 All six samples should come back cleaned: corrections applied, "new line" /
@@ -204,8 +208,8 @@ several seconds per dictation; if that is too slow, use `--model small` (or
 
 - **Linux:** writes `~/.config/autostart/dictate.desktop`.
 - **macOS:** installs a LaunchAgent (`~/Library/LaunchAgents/com.github.diogro.dictate.plist`)
-  and starts it. Under launchd the permissions in step 6 belong to the venv's
-  real Python binary, not the terminal: the script prints its path. Ask the
+  and starts it. Under launchd the permissions in step 6 belong to the pixi
+  environment's real Python binary, not the terminal: the script prints its path. Ask the
   user to add that binary under Accessibility, Input Monitoring and Microphone
   (the "+" button; Cmd+Shift+G to type the path), then restart it with the
   `launchctl kickstart` command the script prints. Stop any copy started from
@@ -224,7 +228,8 @@ several seconds per dictation; if that is too slow, use `--model small` (or
   macOS Cmd+V. The previous clipboard text is restored afterwards.
 - On macOS, progress notifications are skipped (osascript can't replace them,
   so they would pile up); only results and errors are shown.
-- Never commit `~/.config/dictate/env` or any key. `.venv/` is gitignored.
+- Never commit `~/.config/dictate/env` or any key. `.pixi/` is gitignored;
+  `pixi.lock` is committed: run `pixi lock` after changing `pixi.toml`.
 - Restart the daemon after code changes:
   `pkill -f 'python dictate.py'; setsid -f ./run.sh -v` (Linux) or
   `pkill -f 'python dictate.py'; nohup ./run.sh -v &` (macOS).
