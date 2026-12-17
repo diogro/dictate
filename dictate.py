@@ -56,20 +56,36 @@ class Notifier:
     def __init__(self, enabled=True):
         self.enabled = enabled and shutil.which("notify-send") is not None
         self.nid = None
+        self.pending = None
+        self.cond = threading.Condition()
+        if self.enabled:
+            threading.Thread(target=self._worker, daemon=True).start()
 
     def __call__(self, title, body="", urgency="low", timeout_ms=2500):
+        """Non-blocking: only the latest message matters, older unsent ones are dropped."""
         if not self.enabled:
             return
-        cmd = ["notify-send", "-a", "Dictate", "-u", urgency, "-t", str(timeout_ms), "-p"]
-        if self.nid:
-            cmd += ["-r", self.nid]
-        cmd += [title, body]
-        try:
-            out = subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout.strip()
-            if out.isdigit():
-                self.nid = out
-        except Exception as e:  # notifications are best-effort
-            log.debug("notify failed: %s", e)
+        with self.cond:
+            self.pending = (title, body, urgency, timeout_ms)
+            self.cond.notify()
+
+    def _worker(self):
+        while True:
+            with self.cond:
+                while self.pending is None:
+                    self.cond.wait()
+                title, body, urgency, timeout_ms = self.pending
+                self.pending = None
+            cmd = ["notify-send", "-a", "Dictate", "-u", urgency, "-t", str(timeout_ms), "-p"]
+            if self.nid:
+                cmd += ["-r", self.nid]
+            cmd += [title, body]
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout.strip()
+                if out.isdigit():
+                    self.nid = out
+            except Exception as e:  # notifications are best-effort
+                log.debug("notify failed: %s", e)
 
 
 def single_instance(lock_path):
@@ -243,10 +259,55 @@ class Typer:
         else:
             self.kb.type(text)
 
+    TERMINALS = ("terminal", "xterm", "konsole", "kitty", "alacritty", "tilix",
+                 "terminator", "wezterm", "urxvt", "st-256color", "foot", "ghostty")
+
+    @staticmethod
+    def _active_wm_class():
+        try:
+            from Xlib import X, display
+
+            d = display.Display()
+            root = d.screen().root
+            prop = root.get_full_property(d.intern_atom("_NET_ACTIVE_WINDOW"), X.AnyPropertyType)
+            win = d.create_resource_object("window", prop.value[0])
+            cls = win.get_wm_class() or ()
+            d.close()
+            return " ".join(cls).lower()
+        except Exception as e:
+            log.debug("could not read active window class: %s", e)
+            return ""
+
+    @staticmethod
+    def _clip(args, data=None, timeout=1.0):
+        try:
+            if data is None:
+                r = subprocess.run(["xclip", "-selection", "clipboard"] + args,
+                                   capture_output=True, timeout=timeout)
+                return r.stdout if r.returncode == 0 else None
+            # xclip forks to serve the selection: don't capture its stdout or we'd wait on it.
+            subprocess.run(["xclip", "-selection", "clipboard"] + args, input=data,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
     def _paste(self, text):
-        subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True)
-        with self.kb.pressed(keyboard.Key.ctrl):
-            self.kb.tap("v")
+        # Paste instead of typing: synthetic keystrokes go through the keyboard
+        # layout, and dead keys (US alt-intl: ' " ` ~ ^) garble them.
+        previous = self._clip(["-o", "-t", "UTF8_STRING"])
+        self._clip(["-i"], text.encode())
+        cls = self._active_wm_class()
+        terminal = any(t in cls for t in self.TERMINALS)
+        log.debug("pasting into %r (terminal=%s)", cls, terminal)
+        mods = [keyboard.Key.ctrl, keyboard.Key.shift] if terminal else [keyboard.Key.ctrl]
+        for m in mods:
+            self.kb.press(m)
+        self.kb.tap("v")
+        for m in reversed(mods):
+            self.kb.release(m)
+        if previous is not None:
+            # Give the app time to read the clipboard before restoring it.
+            threading.Timer(0.5, self._clip, args=(["-i"], previous)).start()
 
 
 # --------------------------------------------------------------------------- app
@@ -368,8 +429,8 @@ def main():
                    help="auto: use Claude when credentials are present")
     p.add_argument("--claude-model", default="claude-opus-5-5")
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
-    p.add_argument("--output", default="type", choices=["type", "paste"],
-                   help="type: simulate keystrokes; paste: clipboard + Ctrl+V")
+    p.add_argument("--output", default="paste", choices=["paste", "type"],
+                   help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in terminals); type: simulate keystrokes (breaks with dead keys)")
     p.add_argument("--mic", default=None, help="input device name or index (default: system default)")
     p.add_argument("--no-trailing-space", action="store_true")
     p.add_argument("--no-notify", action="store_true")

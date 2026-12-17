@@ -50,7 +50,7 @@ cp dictate.desktop ~/.config/autostart/
 | `--cleanup` | `auto` | `claude` / `off` |
 | `--claude-model` | `claude-opus-5-5` | `claude-haiku-5-5` is faster and cheaper |
 | `--effort` | `low` | Claude effort level |
-| `--output` | `type` | `paste` uses the clipboard + Ctrl+V instead of keystrokes |
+| `--output` | `paste` | clipboard + Ctrl+V (Ctrl+Shift+V in terminals), clipboard restored after; `type` simulates keystrokes, which dead keys on intl layouts garble |
 | `--mic` | system default | input device name or index |
 
 ## Why two Whisper backends
