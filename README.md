@@ -37,7 +37,7 @@ Without credentials the raw Whisper transcript is typed.
 Start at login:
 
 ```sh
-cp dictate.desktop ~/.config/autostart/
+./install-autostart.sh
 ```
 
 ### Options
@@ -55,7 +55,7 @@ cp dictate.desktop ~/.config/autostart/
 
 ## Why two Whisper backends
 
-The GTX TITAN X is a Maxwell GPU (compute 5.2). Current CTranslate2 wheels
+Older NVIDIA cards such as the GTX TITAN X are Maxwell GPUs (compute 5.2). Current CTranslate2 wheels
 (used by faster-whisper) no longer include kernels for it, so the GPU path
 uses openai-whisper on PyTorch 2.6 cu124, which still supports sm_50+ and
 matches the 550 driver's CUDA 12.4. The CPU fallback uses faster-whisper int8.
