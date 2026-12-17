@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dictate
+Comment=Hold Right Alt to dictate (Whisper + Claude)
+Exec=/home/diogro/projects/dictate/run.sh
+Icon=audio-input-microphone
+X-GNOME-Autostart-enabled=true
+NoDisplay=false

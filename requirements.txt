@@ -1,0 +1,12 @@
+# GPU path: PyTorch cu124 still ships Maxwell (sm_50/52) kernels and matches
+# NVIDIA driver 550 (CUDA 12.4). Install with:
+#   pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124
+openai-whisper
+# CPU fallback
+faster-whisper
+# audio, keyboard, Claude
+sounddevice
+numpy
+pynput
+anthropic
