@@ -14,24 +14,28 @@ focused window.
 
 ## Setup
 
+See [AGENTS.md](AGENTS.md) for the full install procedure (written so an AI
+agent can follow it on a new machine). In short:
+
 ```sh
-python3 -m venv .venv          # Python ≥ 3.10 with venv (miniforge's works)
-.venv/bin/pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu124
+python3 -m venv .venv          # Python ≥ 3.10 with venv
+.venv/bin/pip install -r requirements.txt            # CPU
+# NVIDIA GPU: install a PyTorch build for your card first (see AGENTS.md), then
+.venv/bin/pip install -r requirements-gpu.txt
 ```
 
 Claude cleanup is used automatically when an API key is present. Put it in
 `~/.config/dictate/env` (kept out of the repo):
 
 ```sh
-mkdir -p ~/.config/dictate
-echo 'ANTHROPIC_API_KEY=sk-ant-...' > ~/.config/dictate/env
-chmod 600 ~/.config/dictate/env
+mkdir -p ~/.config/dictate && chmod 700 ~/.config/dictate
+read -rs -p "API key: " k && printf 'ANTHROPIC_API_KEY=%s\n' "$k" > ~/.config/dictate/env && chmod 600 ~/.config/dictate/env && unset k
 ```
 
 `ANTHROPIC_API_KEY` set in the environment, or an `ant auth login` profile,
 also works.
 
-Without credentials the raw Whisper transcript is typed.
+Without credentials the raw Whisper transcript is pasted.
 
 ## Run
 
