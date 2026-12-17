@@ -255,7 +255,9 @@ class Dictate:
     def __init__(self, args):
         self.args = args
         self.notify = Notifier(not args.no_notify)
-        self.hotkeys = {keyboard.Key.alt_r, keyboard.Key.alt_gr}
+        # Right Alt sends Alt_R on plain layouts, ISO_Level3_Shift (AltGr) on
+        # intl layouts, Mode_switch on some others: match all by keysym.
+        self.hotkey_vks = {0xFFEA, 0xFE03, 0xFF7E}  # Alt_R, ISO_Level3_Shift, Mode_switch
         self.typer = Typer(args.output, not args.no_trailing_space)
 
         self.notify("Dictate", f"Loading Whisper {args.model}…", timeout_ms=10000)
@@ -281,25 +283,31 @@ class Dictate:
         if self.recording:
             self.chunks.append(indata[:, 0].copy())
 
+    def is_hotkey(self, key):
+        k = getattr(key, "value", key)  # Key enum members wrap a KeyCode
+        return getattr(k, "vk", None) in self.hotkey_vks
+
     # keyboard thread
     def on_press(self, key):
         with self.lock:
-            if key in self.hotkeys:
+            if self.is_hotkey(key):
                 if not self.recording and not self.cancelled:
                     self.chunks = []
                     self.started = time.time()
                     self.recording = True
                     self.stream.start()
+                    log.info("recording")
                     self.notify("🎙 Listening…", "release Right Alt to finish", timeout_ms=60000)
             elif self.recording:
                 # A combo like AltGr+e: not a dictation, drop it.
                 self.recording = False
                 self.cancelled = True
                 self.stream.stop()
+                log.info("cancelled: another key pressed (%s)", key)
                 self.notify("Dictate", "cancelled", timeout_ms=800)
 
     def on_release(self, key):
-        if key not in self.hotkeys:
+        if not self.is_hotkey(key):
             return
         with self.lock:
             was_recording = self.recording
@@ -311,6 +319,7 @@ class Dictate:
             audio = np.concatenate(self.chunks) if self.chunks else np.zeros(0, np.float32)
             self.chunks = []
         if len(audio) < MIN_SECONDS * SAMPLE_RATE:
+            log.info("too short: %.2fs", len(audio) / SAMPLE_RATE)
             self.notify("Dictate", "too short", timeout_ms=800)
             return
         threading.Thread(target=self._process, args=(audio,), daemon=True).start()
