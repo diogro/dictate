@@ -61,3 +61,7 @@ uses openai-whisper on PyTorch 2.6 cu124, which still supports sm_50+ and
 matches the 550 driver's CUDA 12.4. The CPU fallback uses faster-whisper int8.
 After an NVIDIA driver upgrade the GPU path keeps working; a PyTorch upgrade
 past the releases that ship sm_50 kernels would break it.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
