@@ -11,9 +11,14 @@ AltGr / Option characters keep working.
 
 import argparse
 import fcntl
+import json
 import logging
 import os
+import queue
+import select
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -21,8 +26,11 @@ import time
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
-from pynput import keyboard
+
+# Mic and keyboard libraries are imported in main(), not here: the --serve mode
+# runs on headless machines that have no audio device or X display.
+sd = None
+keyboard = None
 
 SAMPLE_RATE = 16000
 MIN_SECONDS = 0.4
@@ -153,17 +161,22 @@ class TorchWhisper:
             raise RuntimeError("CUDA not available to PyTorch")
         self.whisper = whisper
         self.model = whisper.load_model(model_name, device="cuda")
-        self.device = f"cuda/{torch.cuda.get_device_name(0)}"
+        # Volta (compute 7.0) and newer run fp16 fast: about 3x faster than
+        # float32 on an A30, with the same text. Maxwell and Pascal don't.
+        self.fp16 = torch.cuda.get_device_capability(0) >= (7, 0)
+        self.device = f"cuda/{torch.cuda.get_device_name(0)}/{'fp16' if self.fp16 else 'fp32'}"
 
     def language_probs(self, audio):
         w = self.whisper
         mel = w.log_mel_spectrogram(w.pad_or_trim(audio), n_mels=self.model.dims.n_mels)
-        _, probs = self.model.detect_language(mel.to(self.model.device))
+        mel = mel.to(self.model.device)
+        if self.fp16:
+            mel = mel.half()  # whisper's layers run in their input's dtype
+        _, probs = self.model.detect_language(mel)
         return probs
 
     def transcribe(self, audio, lang):
-        # Maxwell has no fast fp16: run in float32.
-        r = self.model.transcribe(audio, language=lang, fp16=False, temperature=0.0,
+        r = self.model.transcribe(audio, language=lang, fp16=self.fp16, temperature=0.0,
                                   condition_on_previous_text=False, no_speech_threshold=0.6)
         return r["text"].strip()
 
@@ -258,20 +271,247 @@ class Transcriber:
                 log.warning("could not load %s: %s", backend.__name__, e)
         raise RuntimeError(f"could not load Whisper model: {last_err}")
 
-    def pick_language(self, audio):
-        if self.language != "auto":
-            return self.language
+    def pick_language(self, audio, language):
+        if language != "auto":
+            return language
         # Only English and Portuguese are expected: pick whichever is likelier.
         probs = self.backend.language_probs(audio)
         lang = max(LANGS, key=lambda l: probs.get(l, 0.0))
         log.info("language: %s (en=%.2f pt=%.2f)", lang, probs.get("en", 0), probs.get("pt", 0))
         return lang
 
-    def __call__(self, audio):
+    def __call__(self, audio, language=None):
+        language = language or self.language
         if np.abs(audio).max() < 0.005:  # mic was silent: Whisper would hallucinate
-            return "", self.language if self.language != "auto" else "en"
-        lang = self.pick_language(audio)
+            return "", language if language != "auto" else "en"
+        lang = self.pick_language(audio, language)
         return self.backend.transcribe(audio, lang), lang
+
+
+# --------------------------------------------------------------------------- remote
+#
+# `--remote HOST` runs Whisper on another machine (one with a big GPU) through
+# ssh: dictate starts `dictate.py --serve` there and exchanges messages over the
+# ssh session's stdin/stdout. Nothing listens on a port, so other users of a
+# shared server can't reach it. A message is two big-endian uint32 lengths (JSON
+# header, payload), the JSON header, then the payload (16-bit PCM audio).
+
+SERVE_IDLE_EXIT = 90   # the server exits after this long without a message
+PING_EVERY = 20        # the client pings this often, so a live server never idles out
+READY_TIMEOUT = 300    # the first start may download the model (~1.5 GB)
+
+
+def write_msg(fd, header, payload=b""):
+    h = json.dumps(header).encode()
+    data = memoryview(struct.pack(">II", len(h), len(payload)) + h + payload)
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def read_exact(fd, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            raise EOFError
+        buf += chunk
+    return bytes(buf)
+
+
+def read_msg(fd):
+    hlen, plen = struct.unpack(">II", read_exact(fd, 8))
+    header = json.loads(read_exact(fd, hlen))
+    return header, read_exact(fd, plen) if plen else b""
+
+
+def serve(args):
+    """Server side of --remote: transcribe audio sent on stdin, reply on stdout."""
+    proto_in = sys.stdin.fileno()
+    proto_out = os.dup(sys.stdout.fileno())
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())  # stray prints must not corrupt replies
+    t = Transcriber(args.model, args.device, "auto")
+    write_msg(proto_out, {"op": "ready", "device": t.device, "model": args.model})
+    while True:
+        if not select.select([proto_in], [], [], SERVE_IDLE_EXIT)[0]:
+            log.info("no message from the client in %ds: exiting", SERVE_IDLE_EXIT)
+            return
+        try:
+            header, payload = read_msg(proto_in)
+        except EOFError:
+            return
+        reply = {"id": header.get("id")}
+        op = header.get("op")
+        if op == "ping":
+            reply["op"] = "pong"
+        elif op == "transcribe":
+            try:
+                audio = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768
+                t0 = time.time()
+                text, lang = t(audio, header.get("language", "auto"))
+                reply.update(op="result", text=text, lang=lang, secs=time.time() - t0)
+            except Exception as e:
+                log.exception("transcription failed")
+                reply.update(op="error", error=str(e))
+        else:
+            reply.update(op="error", error=f"unknown op {op!r}")
+        write_msg(proto_out, reply)
+
+
+class RemoteTranscriber:
+    """Transcribes on a remote machine over ssh; uses the local Transcriber when it can't.
+
+    The connection is kept open and pinged every PING_EVERY seconds, so a dead
+    one (after a suspend, or a network change) is noticed and replaced in the
+    background. A dictation that finds no live connection is transcribed locally.
+    """
+
+    def __init__(self, host, remote_dir, model, language, local, notify=None):
+        self.host = host
+        self.model = model
+        self.language = language
+        self.local = local
+        self.notify = notify or (lambda *a, **k: None)
+        env = "if [ -x .pixi/envs/gpu/bin/python ]; then E=gpu; else E=default; fi"
+        self.cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                    "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", host,
+                    f"cd {shlex.quote(remote_dir)} && {env} && "
+                    f"exec .pixi/envs/$E/bin/python -u dictate.py --serve --model {shlex.quote(model)}"]
+        self.proc = None
+        self.replies = None
+        self.ready = False
+        self.remote_device = None
+        self.last_ok = 0.0
+        self.next_id = 0
+        self.io = threading.Lock()      # one request in flight at a time
+        self.state = threading.Lock()   # guards proc / ready
+        self.wake = threading.Event()
+        threading.Thread(target=self._keep_connected, daemon=True).start()
+
+    @property
+    def device(self):
+        where = f"{self.host} ({self.remote_device})" if self.ready else f"{self.host} (connecting)"
+        return f"remote {where}, local {self.local.device}"
+
+    # ---- connection
+
+    def _keep_connected(self):
+        backoff = 10
+        while True:
+            if not self.ready:
+                if self._connect():
+                    backoff = 10
+                else:
+                    # Don't hammer the server: sshd may rate-limit quick reconnects.
+                    self.wake.wait(backoff)
+                    self.wake.clear()
+                    backoff = min(backoff * 2, 300)
+                    continue
+            self.wake.wait(PING_EVERY)
+            self.wake.clear()
+            if self.ready and time.time() - self.last_ok >= PING_EVERY - 1:
+                self._request({"op": "ping"}, timeout=5)
+
+    def _connect(self):
+        log.info("remote: connecting to %s", self.host)
+        try:
+            proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+        except OSError as e:
+            log.warning("remote: could not run ssh: %s", e)
+            return False
+        replies = queue.Queue()
+        threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
+        threading.Thread(target=self._read_replies, args=(proc, replies), daemon=True).start()
+        try:
+            msg = replies.get(timeout=READY_TIMEOUT)
+        except queue.Empty:
+            msg = None
+        if not msg or msg.get("op") != "ready":
+            log.warning("remote: %s did not start (%s)", self.host,
+                        "timed out" if msg is None and proc.poll() is None else f"exit {proc.poll()}")
+            proc.kill()
+            return False
+        with self.state:
+            self.proc, self.replies = proc, replies
+            self.remote_device = msg.get("device")
+            self.ready = True
+        self.last_ok = time.time()
+        log.info("remote: %s ready, %s on %s", self.host, msg.get("model"), self.remote_device)
+        self.notify("Dictate", f"Remote Whisper ready on {self.host}", timeout_ms=2000, progress=True)
+        return True
+
+    def _drop(self, proc, reason):
+        with self.state:
+            if proc is not self.proc or not self.ready:
+                return
+            self.ready = False
+        log.warning("remote: %s: %s; using the local model until it reconnects", self.host, reason)
+        proc.kill()
+        self.wake.set()
+
+    def _read_replies(self, proc, replies):
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                replies.put(read_msg(fd)[0])
+        except (EOFError, OSError, ValueError) as e:
+            replies.put(None)
+            self._drop(proc, f"connection closed ({type(e).__name__})")
+
+    @staticmethod
+    def _read_stderr(proc):
+        for line in proc.stderr:
+            log.info("remote: %s", line.decode(errors="replace").rstrip())
+
+    def _request(self, header, payload=b"", timeout=10.0):
+        with self.io:
+            with self.state:
+                if not self.ready:
+                    return None
+                proc, replies = self.proc, self.replies
+            self.next_id += 1
+            header["id"] = self.next_id
+            try:
+                write_msg(proc.stdin.fileno(), header, payload)
+            except OSError as e:
+                self._drop(proc, f"send failed ({e})")
+                return None
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    msg = replies.get(timeout=max(0.0, deadline - time.time()))
+                except queue.Empty:
+                    self._drop(proc, f"no reply in {timeout:.0f}s")
+                    return None
+                if msg is None:
+                    return None
+                if msg.get("id") == header["id"]:
+                    self.last_ok = time.time()
+                    return msg
+
+    # ---- used by Dictate
+
+    def prepare(self):
+        """Called when recording starts: check the connection while the user speaks."""
+        if self.ready and time.time() - self.last_ok > 5:
+            threading.Thread(target=self._request, args=({"op": "ping"},),
+                             kwargs={"timeout": 3}, daemon=True).start()
+
+    def __call__(self, audio, language=None):
+        language = language or self.language
+        if self.ready:
+            t0 = time.time()
+            pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+            r = self._request({"op": "transcribe", "language": language}, pcm,
+                              timeout=10 + len(audio) / SAMPLE_RATE)
+            if r and r.get("op") == "result":
+                log.info("remote %s: %.2fs round trip, %.2fs transcribing, language %s",
+                         self.host, time.time() - t0, r["secs"], r["lang"])
+                return r["text"], r["lang"]
+            if r:
+                log.warning("remote: %s", r.get("error"))
+        log.info("transcribing locally")
+        return self.local(audio, language)
 
 
 class Cleaner:
@@ -460,6 +700,10 @@ class Dictate:
 
         self.notify("Dictate", f"Loading Whisper {args.model}…", timeout_ms=10000, progress=True)
         self.transcribe = Transcriber(args.model, args.device, args.language)
+        if args.remote:
+            self.transcribe = RemoteTranscriber(args.remote, args.remote_dir, args.remote_model,
+                                                args.language, local=self.transcribe,
+                                                notify=self.notify)
 
         self.clean = None
         if args.cleanup == "claude" or (args.cleanup == "auto" and has_claude_credentials()):
@@ -495,6 +739,8 @@ class Dictate:
                     self.recording = True
                     self.stream.start()
                     log.info("recording")
+                    if hasattr(self.transcribe, "prepare"):
+                        self.transcribe.prepare()
                     self.notify("🎙 Listening…", f"release {HOTKEY_NAME} to finish", timeout_ms=60000, progress=True)
             elif self.recording:
                 # A combo like AltGr+e / Option+e: not a dictation, drop it.
@@ -577,13 +823,30 @@ def main():
                    help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in Linux terminals, Cmd+V on macOS); "
                         "type: simulate keystrokes (breaks with dead keys)")
     p.add_argument("--mic", default=None, help="input device name or index (default: system default)")
+    p.add_argument("--remote", metavar="HOST", default=None,
+                   help="transcribe on HOST over ssh (dictate installed there); "
+                        "--model is then the local fallback")
+    p.add_argument("--remote-model", default="large-v3-turbo", help="Whisper model on the remote host")
+    p.add_argument("--remote-dir", default="projects/dictate",
+                   help="dictate checkout on the remote host, relative to its home")
+    p.add_argument("--serve", action="store_true",
+                   help="server side of --remote: read audio on stdin, write text on stdout")
     p.add_argument("--no-trailing-space", action="store_true")
     p.add_argument("--no-notify", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
+                        format="%(asctime)s %(levelname)s %(message)s",
+                        stream=sys.stderr)
+    if args.serve:
+        serve(args)
+        return
+
+    global sd, keyboard
+    import sounddevice as sd
+    from pynput import keyboard
+
     load_env_file()
     # An API key from the env file outranking an `ant` login is intended.
     logging.getLogger("anthropic.lib.credentials._auth").setLevel(logging.ERROR)

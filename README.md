@@ -67,6 +67,28 @@ Start at login (XDG autostart on Linux, a LaunchAgent on macOS):
 | `--effort` | `low` | Claude effort level |
 | `--output` | `paste` | clipboard + Ctrl+V (Ctrl+Shift+V in Linux terminals, Cmd+V on macOS), clipboard restored after; `type` simulates keystrokes, which dead keys on intl layouts garble |
 | `--mic` | system default | input device name or index |
+| `--remote` | off | `HOST`: transcribe on another machine over ssh (see below); `--model` becomes the local fallback |
+| `--remote-model` | `large-v3-turbo` | Whisper model on the remote host |
+| `--remote-dir` | `projects/dictate` | dictate checkout on the remote host, relative to its home |
+
+### Transcribing on another machine
+
+A laptop without a GPU can use one on another machine:
+
+```sh
+./run.sh --model small --remote myserver
+```
+
+dictate runs `ssh myserver` and starts `dictate.py --serve` in the remote
+checkout, keeping the model loaded there. Audio and text travel over that ssh
+session's stdin/stdout, so nothing listens on a port. The remote host needs the
+repo at `--remote-dir`, `pixi install` (plus `-e gpu` for an NVIDIA GPU), and
+`ssh myserver` must log in without a password prompt (a key, or an agent).
+
+The connection is pinged every 20 s and reopened in the background when it
+drops (after a suspend, for example). While it's down, dictations are
+transcribed locally with `--model`. The server exits when the ssh session
+closes or after 90 s without hearing from the client, freeing the GPU.
 
 ## Why several Whisper backends
 

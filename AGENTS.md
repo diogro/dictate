@@ -198,7 +198,12 @@ log for `recording`, `language: ...`, `whisper ... ->` and `claude ...` lines.
 
 On CPU only (Intel Macs, Linux without a usable GPU), `large-v3-turbo` takes
 several seconds per dictation; if that is too slow, use `--model small` (or
-`medium`): `./run.sh -v --model small`.
+`medium`): `./run.sh -v --model small`. If the user has ssh access to a machine
+with a GPU, `--remote HOST` is faster still (see the README): install dictate
+there too (steps 3 and 4, no audio or X11 needed), check that
+`ssh -o BatchMode=yes HOST true` works, then run
+`./run.sh -v --model small --remote HOST` and look for `remote: HOST ready` in
+the log.
 
 ### 8. Start at login
 
@@ -221,6 +226,14 @@ several seconds per dictation; if that is too slow, use `--model small` (or
   (Apple Silicon), `TorchWhisper` (NVIDIA on Linux) or `FasterWhisperCPU`.
   `Cleaner` calls Claude, `Typer` pastes, `Dictate` handles keys and audio.
   Platform differences are behind `IS_MAC`.
+- `--remote HOST` wraps the local `Transcriber` in `RemoteTranscriber`, which
+  runs `ssh HOST ... dictate.py --serve` and speaks a small length-prefixed
+  protocol (JSON header + 16-bit PCM) over the session's stdin/stdout. `serve()`
+  moves stray stdout to stderr so library prints can't corrupt replies.
+  `sounddevice` and `pynput` are imported in `main()`, not at module level, so
+  `--serve` runs on headless machines.
+- `TorchWhisper` uses fp16 on compute capability 7.0+ (about 3x faster) and
+  float32 on Maxwell/Pascal.
 - After changing `CLEANUP_SYSTEM`, run `tools/test_cleanup.py`. Keep its
   samples different from the prompt's examples so the test stays honest.
 - Output is pasted, not typed: synthetic keystrokes are garbled by dead keys
