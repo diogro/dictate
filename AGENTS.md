@@ -30,7 +30,10 @@ echo "$XDG_SESSION_TYPE"       # Linux only: must print x11
 Every platform needs [pixi](https://pixi.sh), which installs Python and all
 Python packages into `.pixi/` inside the repo. Check with `command -v pixi`;
 if it's missing: `curl -fsSL https://pixi.sh/install.sh | sh` (no sudo), then
-open a new shell.
+open a new shell. `pixi.lock` needs pixi 0.68 or newer (`pixi --version`). An
+older one stops with "The lock file version is 7, but only up to including
+version 6 is supported": run `pixi self-update`, or update it with the package
+manager that installed it.
 
 **Linux** also needs PortAudio (mic), `xclip` (paste) and `notify-send`
 (notifications) from the system:
@@ -53,7 +56,8 @@ The same happens when the environment's Python is a conda Python that has
 `alsa-lib` installed, e.g. a miniforge base environment.
 
 **macOS** needs nothing else: `pbcopy` and `osascript` are built in, and the
-`sounddevice` wheel bundles PortAudio.
+`sounddevice` wheel bundles PortAudio. Allow about 4 GB of disk: 2 GB for
+`.pixi/` and 1.5 GB for the Whisper model.
 
 ### 3. Clone and install
 
@@ -128,12 +132,11 @@ repo. **Never ask the user to paste the key into the chat**, and never print
 the file. Have them run this in their own terminal, not through the agent:
 
 ```sh
-mkdir -p ~/.config/dictate && chmod 700 ~/.config/dictate
-read -rs -p "API key: " k && printf 'ANTHROPIC_API_KEY=%s\n' "$k" > ~/.config/dictate/env && chmod 600 ~/.config/dictate/env && unset k
+bash -c 'umask 077; mkdir -p ~/.config/dictate && read -rs -p "API key: " k && printf "ANTHROPIC_API_KEY=%s\n" "$k" > ~/.config/dictate/env'
 ```
 
-(macOS's default shell is zsh, where `read -p` means something else: run
-`bash` first, or use `read -rs "k?API key: "` in zsh.)
+(`bash -c` makes it work from any shell: `read -p` means something else in zsh
+and fish.)
 
 Check without revealing it:
 
@@ -169,32 +172,82 @@ If keycode 108 shows something else, find the Right Alt keysym with
 
 **macOS:** the hotkey is Right Option (virtual key 0x3D). macOS must allow the
 app that runs dictate to listen to and send keys and to use the microphone.
-When it is started from a terminal, that app is the terminal (Terminal,
-iTerm2, ...). The user must enable it in **System Settings → Privacy &
-Security** under:
+Which app that is depends on how dictate starts, so first ask the user whether
+they want it to start at login:
+
+- **Started from a terminal:** the terminal itself (Terminal, iTerm2, ...).
+- **Started at login (step 8):** the pixi environment's Python. Permissions
+  given to the terminal don't carry over.
+
+The user must enable that app in **System Settings → Privacy & Security**
+under:
 
 - **Accessibility** (to paste with Cmd+V)
 - **Input Monitoring** (to see Right Option)
 - **Microphone** (macOS asks on the first recording; allow it)
 
-Then quit and reopen the terminal. You can't grant these yourself: ask the
-user, naming the app. If they are missing, the log says `macOS is blocking key
-events` (or no `recording` line appears when Right Option is held).
+Accessibility and Input Monitoring are separate lists, and both are needed.
+You can't grant these yourself: ask the user, naming the app. You can open the
+two pages for them:
+
+```sh
+open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+open "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+```
+
+For the terminal, the user then has to quit it completely (Cmd+Q) and reopen
+it. If you are running in that terminal, this ends your session: tell the user
+how to resume it (`claude --continue` in Claude Code) and give them the step 7
+commands before they quit.
+
+Check both permissions from the terminal that will run dictate:
+
+```sh
+pixi run python -c "
+import ctypes
+F = '/System/Library/Frameworks/'
+a = ctypes.CDLL(F + 'ApplicationServices.framework/ApplicationServices')
+a.AXIsProcessTrusted.restype = ctypes.c_bool
+i = ctypes.CDLL(F + 'IOKit.framework/IOKit')
+print('Accessibility:', a.AXIsProcessTrusted())
+print('Input Monitoring:', i.IOHIDCheckAccess(1) == 0)
+"
+```
+
+Both must be `True`. The log can't replace this check: without Accessibility it
+says `macOS is blocking key events`, but when only Input Monitoring is missing
+it says `ready` with no error, and holding Right Option does nothing.
 
 ### 7. Run and verify
 
 ```sh
-./run.sh -v &        # logs to ~/.cache/dictate.log
+nohup ./run.sh > /dev/null 2>&1 &        # logs to ~/.cache/dictate.log
 sleep 30; tail -n 5 ~/.cache/dictate.log
 ```
 
 Expect `loaded large-v3-turbo on ...` (`mlx/metal`, `cuda/...` or
 `cpu/int8`), `cleanup: Claude (claude-haiku-5-5, effort low)` (or `off`), and
 `ready: hold Right Alt to dictate` (Right Option on macOS). The first run
-downloads the Whisper model (~1.5 GB).
+downloads the Whisper model (~1.5 GB), which can take several minutes: run the
+`tail` again until `ready` appears. Later starts take a few seconds.
 
 Then ask the user to dictate one sentence into any text field and check the
-log for `recording`, `language: ...`, `whisper ... ->` and `claude ...` lines.
+log for `recording`, `language: ...`, `whisper ... ->` and (with cleanup on)
+`claude ...` lines. Tell the user that the log keeps the text of every
+dictation.
+
+If it seems not to be running:
+
+- There is no window or menu bar icon, and macOS shows no notification while
+  recording. Check with `pgrep -lf dictate.py`.
+- `dictate is already running` in the log means a second copy was started and
+  quit. The first one is still up.
+- `ready` but no `recording` line on macOS: Input Monitoring is missing, or
+  dictate wasn't restarted after it was granted (step 6).
+- Another dictation app may be using the same hotkey.
+
+On an M1 Pro, clips of 2 to 7 s take about 1.4 s, so Apple Silicon doesn't
+need `--remote`.
 
 On CPU only (Intel Macs, Linux without a usable GPU), `large-v3-turbo` takes
 several seconds per dictation; if that is too slow, use `--model small` (or
@@ -215,10 +268,11 @@ the log.
 - **macOS:** installs a LaunchAgent (`~/Library/LaunchAgents/com.github.diogro.dictate.plist`)
   and starts it. Under launchd the permissions in step 6 belong to the pixi
   environment's real Python binary, not the terminal: the script prints its path. Ask the
-  user to add that binary under Accessibility, Input Monitoring and Microphone
-  (the "+" button; Cmd+Shift+G to type the path), then restart it with the
-  `launchctl kickstart` command the script prints. Stop any copy started from
-  the terminal first: only one instance can run.
+  user to add that binary under Accessibility and Input Monitoring (the "+"
+  button; Cmd+Shift+G to type the path), then restart it with the
+  `launchctl kickstart` command the script prints. The Microphone list has no
+  "+" button: Python appears there once macOS has asked on the first recording.
+  Stop any copy started from the terminal first: only one instance can run.
 
 ## Working on the code
 
@@ -245,7 +299,8 @@ the log.
   `pixi.lock` is committed: run `pixi lock` after changing `pixi.toml`.
 - Restart the daemon after code changes:
   `pkill -f 'python dictate.py'; setsid -f ./run.sh -v` (Linux) or
-  `pkill -f 'python dictate.py'; nohup ./run.sh -v &` (macOS).
+  `pkill -f 'python dictate.py'; sleep 2; nohup ./run.sh -v > /dev/null 2>&1 &`
+  (macOS; without the `sleep` the new copy can find the old one still running).
 - `run.sh` retries up to 5 times when dictate fails (audio or GPU not ready
   at login). It doesn't retry on exit code 3 (another instance is running) or
   when the process is killed, so `pkill` stops it for good.

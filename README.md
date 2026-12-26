@@ -22,7 +22,7 @@ See [AGENTS.md](AGENTS.md) for the full install procedure (written so an AI
 agent can follow it on a new machine). In short:
 
 ```sh
-pixi install           # Linux CPU, macOS (MLX on Apple Silicon); needs https://pixi.sh
+pixi install           # Linux CPU, macOS (MLX on Apple Silicon); needs https://pixi.sh 0.68+
 pixi install -e gpu    # NVIDIA GPU on Linux: check the PyTorch build in pixi.toml first (see AGENTS.md)
 ```
 
@@ -30,8 +30,7 @@ Claude cleanup is used automatically when an API key is present. Put it in
 `~/.config/dictate/env` (kept out of the repo):
 
 ```sh
-mkdir -p ~/.config/dictate && chmod 700 ~/.config/dictate
-read -rs -p "API key: " k && printf 'ANTHROPIC_API_KEY=%s\n' "$k" > ~/.config/dictate/env && chmod 600 ~/.config/dictate/env && unset k
+bash -c 'umask 077; mkdir -p ~/.config/dictate && read -rs -p "API key: " k && printf "ANTHROPIC_API_KEY=%s\n" "$k" > ~/.config/dictate/env'
 ```
 
 `ANTHROPIC_API_KEY` set in the environment, or an `ant auth login` profile,
@@ -46,8 +45,12 @@ Without credentials the raw Whisper transcript is pasted.
 pixi run dictate -v       # foreground, verbose
 ```
 
-On macOS, allow your terminal under System Settings → Privacy & Security →
-Accessibility, Input Monitoring and Microphone first (details in AGENTS.md).
+On macOS, first allow your terminal under System Settings → Privacy & Security,
+in both Accessibility and Input Monitoring, then quit and reopen it. Allow the
+microphone when macOS asks on the first recording. If holding Right Option does
+nothing, Input Monitoring is usually what's missing (details in AGENTS.md).
+
+The log keeps the text of every dictation.
 
 Start at login (XDG autostart on Linux, a LaunchAgent on macOS):
 
