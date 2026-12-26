@@ -244,6 +244,9 @@ If it seems not to be running:
   quit. The first one is still up.
 - `ready` but no `recording` line on macOS: Input Monitoring is missing, or
   dictate wasn't restarted after it was granted (step 6).
+- `only silence from ...` in the log: that microphone is off or muted. A
+  MacBook's own mic is off while the lid is closed. Set `DICTATE_MIC` (see the
+  README).
 - Another dictation app may be using the same hotkey.
 
 On an M1 Pro, clips of 2 to 7 s take about 1.4 s, so Apple Silicon doesn't

@@ -84,10 +84,25 @@ own selection, such as Claude Code, which copies when you release the mouse. On 
 | `--claude-model` | `claude-haiku-5-5` | small and fast; `claude-opus-5-5` for harder cleanups |
 | `--effort` | `low` | Claude effort level |
 | `--output` | `paste` | clipboard + Ctrl+V (Ctrl+Shift+V in Linux terminals, Cmd+V on macOS), clipboard restored after; `type` simulates keystrokes, which dead keys on intl layouts garble |
-| `--mic` | system default | input device name or index |
+| `--mic` | `$DICTATE_MIC`, else the system default | preferred microphones, in order (see below) |
 | `--remote` | off | `HOST`: transcribe on another machine over ssh (see below); `--model` becomes the local fallback |
 | `--remote-model` | `large-v3-turbo` | Whisper model on the remote host |
 | `--remote-dir` | `projects/dictate` | dictate checkout on the remote host, relative to its home |
+
+### Choosing the microphone
+
+`--mic` takes part of a device name, or several separated by commas. The first
+one connected is used, and the system default when none is. To make it
+permanent, add a line to `~/.config/dictate/env`:
+
+```sh
+DICTATE_MIC=C920
+```
+
+On macOS dictate switches by itself when a microphone is plugged in or removed.
+A MacBook's own microphone is off while the lid is closed, even if it is still
+the default input: with an external display, set `DICTATE_MIC` to another one.
+If dictate records only silence, a notification names the microphone it used.
 
 ### Transcribing on another machine
 

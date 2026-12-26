@@ -13,6 +13,7 @@ Right Shift: it is added to ~/.config/dictate/words.txt.
 """
 
 import argparse
+import ctypes
 import fcntl
 import json
 import logging
@@ -39,6 +40,7 @@ keyboard = None
 
 SAMPLE_RATE = 16000
 MIN_SECONDS = 0.4
+SILENCE_PEAK = 0.005  # quieter than any live mic: it is off or muted
 LANGS = ("en", "pt")
 
 IS_MAC = sys.platform == "darwin"
@@ -363,7 +365,7 @@ class Transcriber:
 
     def __call__(self, audio, language=None, words=()):
         language = language or self.language
-        if np.abs(audio).max() < 0.005:  # mic was silent: Whisper would hallucinate
+        if np.abs(audio).max() < SILENCE_PEAK:  # mic was silent: Whisper would hallucinate
             return "", language if language != "auto" else "en"
         lang = self.pick_language(audio, language)
         prompt = whisper_prompt(words)
@@ -836,6 +838,41 @@ class Typer:
         return text.decode(errors="replace") if text else None
 
 
+# --------------------------------------------------------------------------- microphone
+
+def pick_mic(preferred):
+    """(index, name) of the first connected mic in a comma-separated list, else the default."""
+    inputs = [(i, d["name"]) for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0]
+    for want in (w.strip() for w in (preferred or "").split(",")):
+        for i, name in inputs:
+            if want and (want == str(i) or want.casefold() in name.casefold()):
+                return i, name
+    return None, sd.query_devices(kind="input")["name"]
+
+
+class MacAudioDevices:
+    """Tells when audio devices come or go, or the default input changes.
+
+    PortAudio lists the devices once, at startup, so this asks CoreAudio.
+    """
+
+    def __init__(self):
+        self.lib = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+
+    def _get(self, selector):
+        address = (ctypes.c_uint32 * 3)(int.from_bytes(selector, "big"), int.from_bytes(b"glob", "big"), 0)
+        size = ctypes.c_uint32()
+        if self.lib.AudioObjectGetPropertyDataSize(1, address, 0, None, ctypes.byref(size)):
+            return b""
+        data = ctypes.create_string_buffer(size.value)
+        if self.lib.AudioObjectGetPropertyData(1, address, 0, None, ctypes.byref(size), data):
+            return b""
+        return data.raw[:size.value]
+
+    def snapshot(self):
+        return self._get(b"dev#"), self._get(b"dIn ")
+
+
 # --------------------------------------------------------------------------- app
 
 class Dictate:
@@ -878,8 +915,41 @@ class Dictate:
         self.started = 0.0
         self.busy = threading.Lock()
 
+        self.stream = None
+        self.mic_name = None
+        self._open_mic()
+        if IS_MAC:
+            threading.Thread(target=self._watch_mics, daemon=True).start()
+
+    def _open_mic(self):
+        index, name = pick_mic(self.args.mic)
         self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                                     callback=self._on_audio, device=args.mic)
+                                     callback=self._on_audio, device=index)
+        if name != self.mic_name:
+            log.info("mic: %s", name)
+        self.mic_name = name
+
+    def _watch_mics(self):
+        """Switch mics when one is plugged in or removed (a dock, a webcam, a headset)."""
+        devices = MacAudioDevices()
+        seen = None  # check once at the start: something may have changed while loading
+        while True:
+            now = devices.snapshot()
+            if now != seen:
+                time.sleep(1)  # let a new device settle
+                with self.lock:
+                    if not self.recording:
+                        try:
+                            if self.stream:
+                                self.stream.close()
+                                self.stream = None
+                            sd._terminate()  # the only way to make PortAudio list devices again
+                            sd._initialize()
+                            self._open_mic()
+                            seen = now
+                        except Exception as e:  # tried again on the next round
+                            log.warning("could not open a microphone: %s", e)
+            time.sleep(2)
 
     # audio thread
     def _on_audio(self, indata, frames, t, status):
@@ -898,6 +968,9 @@ class Dictate:
                 self.add_held = True
             if self.vk(key) in self.hotkey_vks:
                 self.hotkey_held = True
+                if self.stream is None:
+                    self.notify("Dictate", "No microphone available", urgency="critical")
+                    return
                 if not self.recording and not self.cancelled:
                     self.chunks = []
                     self.started = time.time()
@@ -977,6 +1050,10 @@ class Dictate:
                 text, lang = self.transcribe(audio, words=words)
                 t1 = time.time()
                 log.info("whisper %.1fs audio -> %.2fs: %r", len(audio) / SAMPLE_RATE, t1 - t0, text)
+                if not text and np.abs(audio).max() < SILENCE_PEAK:
+                    log.warning("only silence from %s", self.mic_name)
+                    self.notify("Dictate heard only silence", f"Microphone: {self.mic_name}", timeout_ms=4000)
+                    return
                 if not text:
                     self.notify("Dictate", "heard nothing", timeout_ms=1200, progress=True)
                     return
@@ -1023,7 +1100,8 @@ def main():
     p.add_argument("--output", default="paste", choices=["paste", "type"],
                    help="paste: clipboard + Ctrl+V (Ctrl+Shift+V in Linux terminals, Cmd+V on macOS); "
                         "type: simulate keystrokes (breaks with dead keys)")
-    p.add_argument("--mic", default=None, help="input device name or index (default: system default)")
+    p.add_argument("--mic", default=None, help="preferred input devices, comma-separated names or indexes; the first one "
+                        "connected is used, else the system default (default: $DICTATE_MIC)")
     p.add_argument("--remote", metavar="HOST", default=None,
                    help="transcribe on HOST over ssh (dictate installed there); "
                         "--model is then the local fallback")
@@ -1049,6 +1127,7 @@ def main():
     from pynput import keyboard
 
     load_env_file()
+    args.mic = args.mic or os.environ.get("DICTATE_MIC")
     # An API key from the env file outranking an `ant` login is intended.
     logging.getLogger("anthropic.lib.credentials._auth").setLevel(logging.ERROR)
     _lock = single_instance(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "dictate.lock")
