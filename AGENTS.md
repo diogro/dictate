@@ -280,6 +280,11 @@ the log.
   (Apple Silicon), `TorchWhisper` (NVIDIA on Linux) or `FasterWhisperCPU`.
   `Cleaner` calls Claude, `Typer` pastes, `Dictate` handles keys and audio.
   Platform differences are behind `IS_MAC`.
+- The word list (`WORDS_FILE`, `~/.config/dictate/words.txt`) is read for every
+  dictation, and goes to Whisper as `initial_prompt` and to Claude as
+  `<known_words>`. It is personal: keep it out of the repo. Hotkey + Right Shift
+  adds the selected text once both keys are up. Right Shift was chosen because
+  it types nothing: hotkey + letter would replace the selection.
 - `--remote HOST` wraps the local `Transcriber` in `RemoteTranscriber`, which
   runs `ssh HOST ... dictate.py --serve` and speaks a small length-prefixed
   protocol (JSON header + 16-bit PCM) over the session's stdin/stdout. `serve()`

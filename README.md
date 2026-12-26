@@ -13,6 +13,7 @@ Claude Haiku (punctuation, filler words, self-corrections, "new line" /
   AltGr / Option characters still work.
 - Whisper runs on the GPU where it can: MLX on Apple Silicon, PyTorch on
   NVIDIA. Elsewhere it uses faster-whisper on the CPU.
+- A personal word list teaches it names and uncommon words (see below).
 - Desktop notifications show listening / transcribing / result (only the
   result on macOS).
 
@@ -57,6 +58,20 @@ Start at login (XDG autostart on Linux, a LaunchAgent on macOS):
 ```sh
 ./install-autostart.sh
 ```
+
+### Names and uncommon words
+
+When dictate gets a name wrong, correct it in the text, select the corrected
+word, then **hold Right Alt (Right Option) and tap Right Shift**. A notification
+confirms it was added. The next dictation uses it, with no restart.
+
+The list is `~/.config/dictate/words.txt`, one word or name per line, and can be
+edited by hand. Whisper gets the newest words as a hint (about 600 characters'
+worth). Claude cleanup gets the whole list, so every word in it is sent to the
+API with each dictation. On macOS the word is read with Cmd+C and your previous
+clipboard text is put back. If the app has nothing to copy, dictate uses a word
+you copied in the last 30 seconds: that covers terminal programs that draw their
+own selection, such as Claude Code, which copies when you release the mouse. On Linux it's read from the X11 selection.
 
 ### Options
 

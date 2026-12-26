@@ -7,6 +7,9 @@ Claude, and pasted into whatever text field has focus.
 
 Pressing any other key while the hotkey is held cancels the recording, so
 AltGr / Option characters keep working.
+
+To teach it a name or an uncommon word, select the word, hold the hotkey and tap
+Right Shift: it is added to ~/.config/dictate/words.txt.
 """
 
 import argparse
@@ -15,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import re
 import select
 import shlex
 import shutil
@@ -23,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +43,7 @@ LANGS = ("en", "pt")
 
 IS_MAC = sys.platform == "darwin"
 HOTKEY_NAME = "Right Option" if IS_MAC else "Right Alt"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dictate"
 
 log = logging.getLogger("dictate")
 
@@ -48,6 +54,7 @@ The transcript is in English or Brazilian Portuguese. Keep it in the language it
 
 Do:
 - Fix punctuation, capitalization, and obvious mis-hearings when context makes the intended word clear.
+- When the message has a <known_words> list, those are names and terms this speaker uses. If something in the transcript sounds like one of them and fits the context, use the listed spelling. Leave ordinary words that already make sense alone, and never add a listed word that wasn't spoken.
 - Remove filler and hesitations ("um", "uh", "like", "you know", "é", "hã", "tipo", "né" when used as filler).
 - Apply spoken self-corrections: when the speaker restarts or corrects themselves ("no, I mean", "scratch that", "quer dizer", "não, espera"), keep only the corrected version.
 - Turn spoken formatting commands into formatting: "new line" / "nova linha" becomes a line break, "new paragraph" / "novo parágrafo" becomes a blank line, "period" / "ponto final", "comma" / "vírgula", "question mark" / "ponto de interrogação" become the symbol.
@@ -144,6 +151,78 @@ def single_instance(lock_path):
     return fh  # keep the handle alive
 
 
+# --------------------------------------------------------------------------- word list
+
+WORDS_FILE = CONFIG_DIR / "words.txt"
+WORDS_HEADER = """\
+# Names and uncommon words for dictate, one per line. Edit freely: the file is
+# read again for every dictation. Lines starting with # are ignored.
+"""
+WORD_MAX_CHARS = 60
+# Whisper keeps only the last ~224 tokens of a prompt; rare names take about one
+# token per 3 characters. Claude gets the whole list.
+PROMPT_MAX_CHARS = 600
+
+
+def load_words(path=WORDS_FILE):
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        log.warning("could not read %s: %s", path, e)
+        return []
+    return [w for w in (line.strip() for line in lines) if w and not w.startswith("#")]
+
+
+def clean_word(text):
+    """The selected text as a word-list entry, or None if it doesn't look like one."""
+    text = text.strip(" \t")
+    if "\n" in text or "\r" in text:  # a paragraph, or an editor copying the whole line
+        return None
+    word = " ".join(text.split()).strip(" .,;:!?\"'()[]{}<>“”‘’«»…#")
+    if not any(c.isalpha() for c in word) or len(word) > WORD_MAX_CHARS or len(word.split()) > 5:
+        return None
+    return word
+
+
+def add_word(word, path=WORDS_FILE):
+    """Add a word; one that is there with other capitals is replaced. False if already listed."""
+    if word in load_words(path):
+        return False
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600)
+        lines = WORDS_HEADER.splitlines()
+    lines = [line for line in lines if line.strip().casefold() != word.casefold()] + [word]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
+def whisper_prompt(words):
+    """The word list as a Whisper prompt: the newest words that fit, or None."""
+    picked, size = [], 0
+    for w in reversed(words):
+        size += len(w) + 2
+        if size > PROMPT_MAX_CHARS:
+            break
+        picked.append(w)
+    # Names only: with a label ("Glossary: ..."), Whisper loops on the label when it hears noise.
+    return ", ".join(reversed(picked)) + "." if picked else None
+
+
+def parrots_prompt(text, prompt):
+    """True if Whisper repeated its prompt or got stuck in a loop, as it does on noise."""
+    raw = text.encode()
+    if len(raw) > 60 and len(raw) / len(zlib.compress(raw)) > 2.4:  # Whisper's own loop threshold
+        return True
+    said = re.findall(r"\w+", text.casefold())
+    hinted = set(re.findall(r"\w+", prompt.casefold()))
+    return len(said) >= 3 and set(said) <= hinted
+
+
 # --------------------------------------------------------------------------- speech
 
 class TorchWhisper:
@@ -175,8 +254,9 @@ class TorchWhisper:
         _, probs = self.model.detect_language(mel)
         return probs
 
-    def transcribe(self, audio, lang):
+    def transcribe(self, audio, lang, prompt=None):
         r = self.model.transcribe(audio, language=lang, fp16=self.fp16, temperature=0.0,
+                                  initial_prompt=prompt,
                                   condition_on_previous_text=False, no_speech_threshold=0.6)
         return r["text"].strip()
 
@@ -218,10 +298,10 @@ class MLXWhisper:
         _, probs = self.model.detect_language(segment)
         return probs
 
-    def transcribe(self, audio, lang):
+    def transcribe(self, audio, lang, prompt=None):
         r = self.mlx_whisper.transcribe(audio, path_or_hf_repo=self.repo, language=lang,
                                         temperature=0.0, condition_on_previous_text=False,
-                                        fp16=True)
+                                        fp16=True, initial_prompt=prompt)
         return r["text"].strip()
 
 
@@ -239,9 +319,10 @@ class FasterWhisperCPU:
         _, _, probs = self.model.detect_language(audio)
         return dict(probs)
 
-    def transcribe(self, audio, lang):
+    def transcribe(self, audio, lang, prompt=None):
         segments, _ = self.model.transcribe(audio, language=lang, beam_size=5, vad_filter=True,
-                                            condition_on_previous_text=False)
+                                            condition_on_previous_text=False,
+                                            initial_prompt=prompt)
         return " ".join(s.text.strip() for s in segments).strip()
 
 
@@ -280,12 +361,17 @@ class Transcriber:
         log.info("language: %s (en=%.2f pt=%.2f)", lang, probs.get("en", 0), probs.get("pt", 0))
         return lang
 
-    def __call__(self, audio, language=None):
+    def __call__(self, audio, language=None, words=()):
         language = language or self.language
         if np.abs(audio).max() < 0.005:  # mic was silent: Whisper would hallucinate
             return "", language if language != "auto" else "en"
         lang = self.pick_language(audio, language)
-        return self.backend.transcribe(audio, lang), lang
+        prompt = whisper_prompt(words)
+        text = self.backend.transcribe(audio, lang, prompt)
+        if prompt and parrots_prompt(text, prompt):
+            log.info("whisper repeated the word list: transcribing again without it")
+            text = self.backend.transcribe(audio, lang)
+        return text, lang
 
 
 # --------------------------------------------------------------------------- remote
@@ -347,7 +433,7 @@ def serve(args):
             try:
                 audio = np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768
                 t0 = time.time()
-                text, lang = t(audio, header.get("language", "auto"))
+                text, lang = t(audio, header.get("language", "auto"), header.get("words", []))
                 reply.update(op="result", text=text, lang=lang, secs=time.time() - t0)
             except Exception as e:
                 log.exception("transcription failed")
@@ -497,12 +583,12 @@ class RemoteTranscriber:
             threading.Thread(target=self._request, args=({"op": "ping"},),
                              kwargs={"timeout": 3}, daemon=True).start()
 
-    def __call__(self, audio, language=None):
+    def __call__(self, audio, language=None, words=()):
         language = language or self.language
         if self.ready:
             t0 = time.time()
             pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
-            r = self._request({"op": "transcribe", "language": language}, pcm,
+            r = self._request({"op": "transcribe", "language": language, "words": list(words)}, pcm,
                               timeout=10 + len(audio) / SAMPLE_RATE)
             if r and r.get("op") == "result":
                 log.info("remote %s: %.2fs round trip, %.2fs transcribing, language %s",
@@ -511,7 +597,7 @@ class RemoteTranscriber:
             if r:
                 log.warning("remote: %s", r.get("error"))
         log.info("transcribing locally")
-        return self.local(audio, language)
+        return self.local(audio, language, words)
 
 
 class Cleaner:
@@ -525,8 +611,9 @@ class Cleaner:
         self.model = model
         self.effort = effort
 
-    def __call__(self, text, lang):
+    def __call__(self, text, lang, words=()):
         a = self.anthropic
+        known = "<known_words>\n" + "\n".join(words) + "\n</known_words>\n" if words else ""
         request = dict(
             model=self.model,
             max_tokens=4096,
@@ -534,7 +621,7 @@ class Cleaner:
             output_config={"effort": self.effort},
             messages=[{
                 "role": "user",
-                "content": f"Language: {'Portuguese' if lang == 'pt' else 'English'}\n"
+                "content": f"Language: {'Portuguese' if lang == 'pt' else 'English'}\n{known}"
                            f"<transcript>\n{text}\n</transcript>",
             }],
         )
@@ -567,7 +654,7 @@ class Cleaner:
         return out
 
 
-ENV_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dictate" / "env"
+ENV_FILE = CONFIG_DIR / "env"
 
 
 def load_env_file(path=ENV_FILE):
@@ -606,6 +693,15 @@ class Typer:
         self.mode = mode
         self.trailing_space = trailing_space
         self.kb = keyboard.Controller()
+        self.board = None
+        if IS_MAC:
+            from AppKit import NSPasteboard  # comes with pynput
+
+            self.board = NSPasteboard.generalPasteboard()
+            self.board_lock = threading.Lock()
+            self.board_count = self.board.changeCount()
+            self.copied_at = 0.0  # when the user (or an app) last copied something
+            threading.Thread(target=self._watch_clipboard, daemon=True).start()
 
     def __call__(self, text):
         if not text:
@@ -672,7 +768,7 @@ class Typer:
         # Paste instead of typing: synthetic keystrokes go through the keyboard
         # layout, and dead keys (US alt-intl: ' " ` ~ ^) garble them.
         previous = self.clip_read()
-        self.clip_write(text.encode())
+        self._set_clip(text.encode())
         mods = self.paste_modifiers()
         for m in mods:
             self.kb.press(m)
@@ -681,21 +777,83 @@ class Typer:
             self.kb.release(m)
         if previous is not None:
             # Give the app time to read the clipboard before restoring it.
-            threading.Timer(0.5, self.clip_write, args=(previous,)).start()
+            threading.Timer(0.5, self._set_clip, args=(previous,)).start()
+
+    # macOS: know when the user last copied something, not counting dictate's own writes.
+    RECENT_COPY = 30.0
+
+    def _set_clip(self, data):
+        if self.board is None:
+            self.clip_write(data)
+            return
+        with self.board_lock:
+            self._note_copy()
+            self.clip_write(data)
+            self.board_count = self.board.changeCount()
+
+    def _note_copy(self):
+        count = self.board.changeCount()
+        if count != self.board_count:
+            self.board_count = count
+            self.copied_at = time.time()
+
+    def _watch_clipboard(self):
+        while True:
+            with self.board_lock:
+                self._note_copy()
+            time.sleep(1)
+
+    def selected_text(self):
+        """The text selected in the focused window, or None.
+
+        On macOS, falls back to text copied in the last RECENT_COPY seconds:
+        full-screen terminal programs (Claude Code, vim, tmux) can draw their own
+        selection, which the terminal can't copy but the program usually does.
+        """
+        if not IS_MAC:  # X11 publishes the selection: no need to copy it
+            try:
+                r = subprocess.run(["xclip", "-selection", "primary", "-o", "-t", "UTF8_STRING"],
+                                   capture_output=True, timeout=1.0)
+            except (subprocess.TimeoutExpired, FileNotFoundError):
+                return None
+            return r.stdout.decode(errors="replace") if r.returncode == 0 else None
+        with self.board_lock:
+            self._note_copy()
+            previous = self.clip_read()
+            with self.kb.pressed(keyboard.Key.cmd):
+                self.kb.tap("c")
+            deadline = time.time() + 1.0
+            while self.board.changeCount() == self.board_count and time.time() < deadline:
+                time.sleep(0.02)
+            if self.board.changeCount() == self.board_count:  # the app had nothing to copy
+                text = previous if time.time() - self.copied_at < self.RECENT_COPY else None
+            else:
+                time.sleep(0.05)  # apps clear the clipboard first, then write to it
+                text = self.clip_read()
+                if previous is not None:
+                    self.clip_write(previous)
+                self.board_count = self.board.changeCount()
+        return text.decode(errors="replace") if text else None
 
 
 # --------------------------------------------------------------------------- app
 
 class Dictate:
+    ADD_WORD_WINDOW = 1.5  # Right Shift later than this into a recording only cancels it
+
     def __init__(self, args):
         self.args = args
         self.notify = Notifier(not args.no_notify)
         if IS_MAC:
             self.hotkey_vks = {0x3D}  # kVK_RightOption
+            self.release_vks = self.hotkey_vks
+            self.add_vks = {0x3C}  # kVK_RightShift
         else:
             # Right Alt sends Alt_R on plain layouts, ISO_Level3_Shift (AltGr) on
             # intl layouts, Mode_switch on some others: match all by keysym.
             self.hotkey_vks = {0xFFEA, 0xFE03, 0xFF7E}
+            self.release_vks = self.hotkey_vks | {0xFFE8}  # Alt_R is Meta_R while Shift is down
+            self.add_vks = {0xFFE2}  # Shift_R
         self.typer = Typer(args.output, not args.no_trailing_space)
 
         self.notify("Dictate", f"Loading Whisper {args.model}…", timeout_ms=10000, progress=True)
@@ -713,6 +871,9 @@ class Dictate:
         self.lock = threading.Lock()
         self.recording = False
         self.cancelled = False
+        self.hotkey_held = False
+        self.add_held = False
+        self.add_armed = False  # hotkey + Right Shift pressed: add the selection on release
         self.chunks = []
         self.started = 0.0
         self.busy = threading.Lock()
@@ -725,14 +886,18 @@ class Dictate:
         if self.recording:
             self.chunks.append(indata[:, 0].copy())
 
-    def is_hotkey(self, key):
-        k = getattr(key, "value", key)  # Key enum members wrap a KeyCode
-        return getattr(k, "vk", None) in self.hotkey_vks
+    @staticmethod
+    def vk(key):
+        return getattr(getattr(key, "value", key), "vk", None)  # Key enum members wrap a KeyCode
 
     # keyboard thread
     def on_press(self, key):
         with self.lock:
-            if self.is_hotkey(key):
+            is_add = self.vk(key) in self.add_vks
+            if is_add:
+                self.add_held = True
+            if self.vk(key) in self.hotkey_vks:
+                self.hotkey_held = True
                 if not self.recording and not self.cancelled:
                     self.chunks = []
                     self.started = time.time()
@@ -747,13 +912,30 @@ class Dictate:
                 self.recording = False
                 self.cancelled = True
                 self.stream.stop()
+                if is_add and time.time() - self.started < self.ADD_WORD_WINDOW:
+                    self.add_armed = True
+                    return
                 log.info("cancelled: another key pressed (%s)", key)
                 self.notify("Dictate", "cancelled", timeout_ms=800, progress=True)
+            elif not is_add:
+                self.add_armed = False  # Option+Shift+letter types a character: not for us
 
     def on_release(self, key):
-        if not self.is_hotkey(key):
+        is_hotkey = self.vk(key) in self.release_vks
+        is_add = self.vk(key) in self.add_vks
+        if not (is_hotkey or is_add):
             return
         with self.lock:
+            if is_hotkey:
+                self.hotkey_held = False
+            else:
+                self.add_held = False
+            # Wait until both keys are up, or they would modify the copy shortcut.
+            if self.add_armed and not self.hotkey_held and not self.add_held:
+                self.add_armed = False
+                threading.Thread(target=self._add_selection, daemon=True).start()
+            if not is_hotkey:
+                return
             was_recording = self.recording
             self.recording = False
             self.cancelled = False
@@ -768,12 +950,31 @@ class Dictate:
             return
         threading.Thread(target=self._process, args=(audio,), daemon=True).start()
 
+    def _add_selection(self):
+        with self.busy:  # not while a dictation is using the clipboard
+            try:
+                text = self.typer.selected_text()
+                word = clean_word(text) if text else None
+                if word is None:
+                    log.info("word list: %s", "selection is not a word or name" if text else "nothing selected")
+                    self.notify("Dictate", "Select one word or name first", timeout_ms=2000)
+                elif add_word(word):
+                    log.info("word list: added %r", word)
+                    self.notify("Added to word list", word, timeout_ms=2000)
+                else:
+                    log.info("word list: %r is already there", word)
+                    self.notify("Already in word list", word, timeout_ms=2000)
+            except Exception as e:
+                log.exception("could not add word")
+                self.notify("Dictate error", str(e), urgency="critical", timeout_ms=5000)
+
     def _process(self, audio):
         with self.busy:  # keep dictations in order
             try:
                 self.notify("⏳ Transcribing…", timeout_ms=30000, progress=True)
                 t0 = time.time()
-                text, lang = self.transcribe(audio)
+                words = load_words()
+                text, lang = self.transcribe(audio, words=words)
                 t1 = time.time()
                 log.info("whisper %.1fs audio -> %.2fs: %r", len(audio) / SAMPLE_RATE, t1 - t0, text)
                 if not text:
@@ -781,7 +982,7 @@ class Dictate:
                     return
                 if self.clean:
                     self.notify("✨ Cleaning up…", text, timeout_ms=30000, progress=True)
-                    cleaned = self.clean(text, lang)
+                    cleaned = self.clean(text, lang, words)
                     log.info("claude %.2fs: %r", time.time() - t1, cleaned)
                     if cleaned is not None:
                         text = cleaned
